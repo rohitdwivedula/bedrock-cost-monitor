@@ -8,6 +8,12 @@ import server
 
 
 class PricingTests(unittest.TestCase):
+    def test_public_name_is_id_specific(self):
+        mid = 'mistral.devstral-2-123b'
+        cat = {mid: ['Mistral', 'Devstral 2 123B']}
+        from models import resolve
+        self.assertEqual(resolve(mid, cat, {'Devstral'}), ('Devstral', 'Devstral 2 123B'))
+
     def test_price_cut(self):
         rt = {}
         rates.update(rt, [('M', 'input', '2026-01-01', 5)], {('M', 'output'): 10}, '2026-01-01')

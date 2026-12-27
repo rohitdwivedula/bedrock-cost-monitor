@@ -93,11 +93,14 @@ def resolve(model_id, cat=None, rate_keys=None):
     # ("OpenAI GPT-6.1 Sol") and sometimes not ("Claude Opus 5.5"), so try
     # both forms as rate keys. The display name is always the bare modelName.
     candidates = [name] + ([f"{provider} {name}"] if provider else [])
+    # AWS lists this exact model ID under the shorter product name.
+    if base == 'mistral.devstral-2-123b':
+        candidates.append('Devstral')
     display = name
     if rate_keys is not None:
         for c in candidates:
             if c in rate_keys:
-                return c, c
+                return c, display if c == "Devstral" else c
         # tolerate hyphen/space drift between the catalogue and Cost Explorer
         norm = lambda s: re.sub(r'[^a-z0-9.]', '', s.lower())
         want = {norm(c) for c in candidates}
