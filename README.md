@@ -23,7 +23,8 @@ aws sts get-caller-identity          # confirm credentials work
 ```
 
 Requires an AWS identity with `s3:GetObject` and `s3:ListBucket` on the
-invocation-log buckets and `ce:GetCostAndUsage`. Bedrock invocation logging must
+invocation-log buckets, plus `ce:GetCostAndUsage`, `pricing:GetProducts` and
+`bedrock:ListFoundationModels`. Bedrock invocation logging must
 be enabled **in every region you use** — it is a per-region setting, and calls
 made in an unlogged region are invisible here.
 
@@ -38,9 +39,9 @@ writes full prompts and completions into S3.
 | `server.py` | HTTP origin. Serves `index.html`, `GET /api/data`, `POST /api/refresh`. |
 | `collect.py` | Syncs new log objects from S3 into `spend.db` (SQLite). Incremental. |
 | `rates.py` | Derives per-token rates from Cost Explorer into `rates.json`. |
-| `build_data.py` | Maps Bedrock model ids to Cost Explorer service names. Imported by `server.py`. |
+| `models.py` | Maps Bedrock model ids to Cost Explorer service names. Imported by `server.py`. |
 | `dashconfig.py` | Loads `config.json`. Override the path with `DASH_CONFIG`. |
-| `refresh.sh` | Runs the pipeline: rates, then collect. `--fast` skips rates. |
+| `refresh.sh` | Collects logs, then checks pricing. `--fast` skips pricing. |
 | `index.html` | Single-file frontend. Hand-rolled SVG, no CDN or build step. |
 
 `GET /api/data` takes `from`, `to`, `hours`, `interval` and `tzoff`, and does the
@@ -69,9 +70,21 @@ IANA zone name and bucketing with `zoneinfo`.
   `DASH_LOOKBACK_DAYS=30 ./refresh.sh`. Nothing currently detects the gap.
 - **Attribution is per IAM user**, taken from `identity.arn` in each record. Two
   access keys belonging to one user are indistinguishable.
-- **A model missing from `rates.json` prices at $0.** This happens when a model is
-  new and Cost Explorer has not billed it yet. Re-run `rates.py` once billing
-  catches up.
+## Pricing history
+
+Run `./refresh.sh` periodically. After collection, it checks for a daily pricing
+refresh or a new unpriced model used in the last 24 hours. Attempts are at least
+one hour apart. Browser refresh only collects logs. Run `python3 -I rates.py`
+to force a pricing update. Failed AWS pricing requests leave the prior file intact.
+
+Cost Explorer usage charges are blended within each UTC day, model and token
+type across regions. Each refresh revisits the last 120 days and retains older
+observations. Intraday price changes cannot be isolated. Without a same-day
+rate the dashboard estimates using the latest preceding billed or standard
+public rate. Before the first observation it uses the earliest available public
+price or billed rate as an estimate. Public prices are dated by observation,
+so a price change before collection began may be unknown. Missing token types
+are excluded and flagged. Totals do not include credits or taxes.
 
 ## Deployment
 

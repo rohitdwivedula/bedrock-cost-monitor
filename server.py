@@ -55,7 +55,7 @@ GRAINS = {"minute": "%Y-%m-%dT%H:%M", "hour": "%Y-%m-%dT%H:00"}
 MAXROWS = 20000          # safety valve, not calendar logic
 
 def query(frm, to, grain):
-    """(rows, grain_used, span, unpriced, list_priced).
+    """(rows, grain_used, span, unpriced, list_priced, pricing_updated).
 
     Everything here is UTC. The client sends UTC bounds and a grain, gets UTC
     bucket keys back, and does all local-calendar bucketing itself -- the
@@ -95,22 +95,31 @@ def query(frm, to, grain):
     out, unpriced, listed = [], {}, set()
     for r in raw:
         key, disp = resolve(r["model_id"], cat, keys)
-        p = {k: v for k, v in (rt.get(key) or {}).items() if not k.startswith("_")} if key else {}
-        toks = r["i"] + r["o"] + r["cr"] + r["cw"]
-        if not p and toks:
-            unpriced[disp] = unpriced.get(disp, 0) + toks
-        elif p and (rt.get(key) or {}).get("_source") == "list":
+        cost, missing, sources = 0., 0, set()
+        for tier, field in zip(TIERS, ('i', 'o', 'cr', 'cw')):
+            count = r[field]
+            if not count:
+                continue
+            price, source = price_for(rt.get(key, {}), tier, r['t'][:10])
+            if price is None:
+                missing += count
+            else:
+                cost += count * price / 1e6
+                sources.add(source)
+        if missing:
+            unpriced[disp] = unpriced.get(disp, 0) + missing
+        if 'list' in sources:
             listed.add(disp)
-        cost = (r["i"]/1e6)*p.get("input",0) + (r["o"]/1e6)*p.get("output",0) \
-             + (r["cr"]/1e6)*p.get("cache_read",0) + (r["cw"]/1e6)*p.get("cache_write",0)
         out.append({"t": r["t"], "user": r["user"], "model": disp, "calls": r["calls"],
-                    "cost": round(cost, 6), "in": r["i"], "out": r["o"],
-                    "cache_read": r["cr"], "cache_write": r["cw"], "priced": bool(p)})
+                    "cost": cost, "in": r["i"], "out": r["o"],
+                    "cache_read": r["cr"], "cache_write": r["cw"], "priced": not missing,
+                    "missing": missing, "sources": sorted(sources)})
     unp = [{"model": k, "tokens": v} for k, v in sorted(unpriced.items(), key=lambda kv: -kv[1])]
-    return out, grain, {"min": span["a"], "max": span["b"]}, unp, sorted(listed)
+    return out, grain, {"min": span["a"], "max": span["b"]}, unp, sorted(listed), rt.get("_updated")
 
 sys.path.insert(0, HERE)
 from models import catalogue, resolve
+from rates import price_for, TIERS
 
 def run_pipeline():
     """(ok, message, seconds). Never raises."""
@@ -222,13 +231,13 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         q = parse_qs(u.query)
         one = lambda k, d=None: (q.get(k) or [d])[0]
         try:
-            rows, grain, span, unpriced, listed = query(one("from"), one("to"), one("grain"))
+            rows, grain, span, unpriced, listed, updated = query(one("from"), one("to"), one("grain"))
         except ValueError as e:
             return self._json(400, {"error": str(e)})
         except Exception as e:
             return self._json(500, {"error": str(e)})
         return self._json(200, {
-            "generated": last_built(), "grain": grain, "rows": rows, "span": span,
+            "pricing_updated": updated, "generated": last_built(), "grain": grain, "rows": rows, "span": span,
             "users": sorted({r["user"] for r in rows}),
             "models": sorted({r["model"] for r in rows}),
             "unpriced_models": unpriced,

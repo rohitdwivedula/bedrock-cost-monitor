@@ -46,8 +46,16 @@ def catalogue(regions=None, force=False):
         regions = [CE_REGION, "us-east-2", "us-west-1", "us-west-2"]
     got = _fetch(regions)
     if got:
-        with open(CACHE, "w") as f:
+        # Preserve older model IDs if a region is unavailable or a model retires.
+        try:
+            with open(CACHE) as f:
+                got = {**json.load(f), **got}
+        except (OSError, ValueError):
+            pass
+        tmp = CACHE + "." + str(os.getpid())
+        with open(tmp, "w") as f:
             json.dump(got, f, indent=1, sort_keys=True)
+        os.replace(tmp, CACHE)
         return got
     try:                                   # network failed; fall back to stale cache
         with open(CACHE) as f:

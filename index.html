@@ -111,6 +111,7 @@
     <button id="theme">Theme</button>
   </header>
 
+  <div class="note" id="coverage" role="status"></div>
   <div class="tiles" id="tiles"></div>
 
   <div class="card">
@@ -172,9 +173,10 @@
 const SERIES=['--s1','--s2','--s3','--s4','--s5','--s6','--s7','--s8'], OTHER='--s9';
 const $=s=>document.querySelector(s);
 const cssv=n=>getComputedStyle(document.documentElement).getPropertyValue(n).trim();
-const money=v=> v===0 ? '$0'
-  : '$'+(v>=1000 ? v.toLocaleString('en-US',{maximumFractionDigits:0})
-       : v>=1 ? v.toFixed(2) : v.toFixed(4));
+const money=v=>v===0?'$0':v<0.01?'&lt;$0.01':'$'+v.toLocaleString('en-US',
+  {minimumFractionDigits:2,maximumFractionDigits:2});
+const spend=(cost,missing)=>missing?(cost?money(cost)+' (partial)':'Unpriced'):money(cost);
+const tokens=r=>r.in+r.out+r.cache_read+r.cache_write;
 const num=v=>v.toLocaleString('en-US');
 const TZ=Intl.DateTimeFormat().resolvedOptions().timeZone;
 const TZABBR=new Date().toLocaleTimeString('en-US',{timeZoneName:'short'}).split(' ').pop();
@@ -234,7 +236,6 @@ fetchData().then(init).catch(e=>{
 
 function init(){
   scheduleStamp();
-  renderNote();
   buildChips();
   $('#range').onchange=e=>{
     const v=e.target.value;
@@ -343,23 +344,15 @@ function doRefresh(){
     .catch(e=>{ $('#rstat').textContent='refresh failed'; countdown(MINGAP); });
 }
 
-function renderNote(){
-  const u=(D && D.unpriced_models) || [];
-  const l=(D && D.list_priced_models) || [];
-  const notes=['Spend is attributed per IAM user, from Bedrock invocation logs across all four '
-    +'regions. Times are in your local zone ('+TZ+', '+TZABBR+'). Token counts are exact; '
-    +'cost is tokens times a rate derived from your AWS invoice.'];
-  if(l.length) notes.push('<sup>\u2020</sup> '+l.join(', ')+': priced from the public AWS price '
-    +'list rather than your invoice, so it excludes any discount. Approximate.');
-  if(u.length) notes.push('<sup>\u2021</sup> '+u.map(m=>m.model+', '+num(m.tokens)+' tokens')
-    .join('; ')+': AWS publishes no billed rate or list price yet, so excluded from the totals '
-    +'rather than counted as zero.');
-  $('#note').innerHTML=notes.map(n=>'<p>'+n+'</p>').join('');
-}
-function marker(model){
-  if(((D&&D.unpriced_models)||[]).some(m=>m.model===model)) return '<sup class="mk">\u2021</sup>';
-  if(((D&&D.list_priced_models)||[]).includes(model))       return '<sup class="mk">\u2020</sup>';
-  return '';
+function renderNote(rows){
+  const total=rows.reduce((a,r)=>a+tokens(r),0);
+  const missing=rows.reduce((a,r)=>a+r.missing,0);
+  const coverage=missing?'Partial spend · '+num(missing)+' of '+num(total)+' tokens unpriced'
+    :total?'All tokens priced':'No tokens in this selection';
+  const updated=D.pricing_updated?new Date(D.pricing_updated).toLocaleString():'pending';
+  $('#coverage').textContent=coverage+' · Pricing updated '+updated;
+  $('#coverage').style.borderColor=missing?'#b7791f':'';
+  $('#note').textContent='Spend uses daily AWS usage charges per token type. List prices and rates from other dates are estimates. Unpriced tokens are excluded. Times shown in '+TZ+'.';
 }
 function stamp(){
   $('#gen').textContent = D && D.generated
@@ -384,8 +377,12 @@ function render(){
     if(new Set(D.rows.map(r=>localKey(r.t,gran))).size<=400) break;
   }
   const rows=D.rows.filter(r=>state.users.has(r.user));
+  for(const r of rows){
+    r.missing ??= r.priced?0:tokens(r);
+    r.sources ??= [];
+  }
   const key=state.groupby;
-  const totals={}; rows.forEach(r=>totals[r[key]]=(totals[r[key]]||0)+r.cost);
+  const totals={}; rows.filter(r=>!r.missing || r.cost).forEach(r=>totals[r[key]]=(totals[r[key]]||0)+r.cost);
   const names=Object.keys(totals).sort((a,b)=>totals[b]-totals[a]);
   const top=names.slice(0,8), rest=new Set(names.slice(8));
   const colorOf={}; top.forEach((n,i)=>colorOf[n]=cssv(SERIES[i]));
@@ -395,13 +392,13 @@ function render(){
 
   const buckets=[...new Set(rows.map(r=>localKey(r.t,gran)))].sort();
   const mat={}; series.forEach(s=>mat[s]=Object.fromEntries(buckets.map(b=>[b,0])));
-  rows.forEach(r=>{ mat[label(r)][localKey(r.t,gran)]+=r.cost; });
+  rows.filter(r=>!r.missing || r.cost).forEach(r=>{ mat[label(r)][localKey(r.t,gran)]+=r.cost; });
 
   const GN={minute:'Per-minute',hour:'Hourly',day:'Daily'};
   // keep the Interval control honest about what is actually on screen
   const autoOpt=$('#gran').querySelector('option[value="auto"]');
   autoOpt.textContent = state.interval==='auto' ? 'Auto \u2014 '+gran : 'Auto';
-  renderNote();
+  renderNote(rows);
   tiles(rows,totals,names,key,gran,buckets.length);
   $('#cap1').textContent=GN[gran]+' cost, one line per '+key+'. Hover for the interval total.'
     +(state.interval!=='auto' && state.interval!==gran
@@ -411,7 +408,7 @@ function render(){
   chart(buckets,series,mat,colorOf,gran);
   legend(series,colorOf,mat,buckets);
   rank(rows);
-  table(rows,key,rest);
+  table(rows,key);
 }
 
 function tiles(rows,totals,names,key,gran,nb){
@@ -419,7 +416,7 @@ function tiles(rows,totals,names,key,gran,nb){
   const calls=rows.reduce((a,r)=>a+r.calls,0);
   const topn=names[0]||'--';
   const t=[
-    ['Total spend',money(total), nb?('over '+nb+' '+gran+(nb>1?'s':'')):'no data in range'],
+    [rows.some(r=>r.missing)?'Partial spend':'Total spend',spend(total,rows.some(r=>r.missing)), nb?('over '+nb+' '+gran+(nb>1?'s':'')):'no data in range'],
     ['Calls',num(calls), nb?(Math.round(calls/Math.max(nb,1))+' per '+gran):''],
     ['Top '+key, topn, topn==='--'?'':money(totals[topn]||0)],
     ['Users active',String(new Set(rows.map(r=>r.user)).size),'of '+D.users.length+' in range']
@@ -438,6 +435,7 @@ function axisLabel(b,gran){
 function chart(buckets,series,mat,colorOf,gran){
   const el=$('#chart');
   if(!buckets.length){ el.innerHTML='<div class="empty">No calls in this range.</div>'; return; }
+  if(!series.length){ el.innerHTML='<div class="empty">Unpriced</div>'; return; }
   const W=1080,H=330,L=62,R=96,T=16,B=34,iw=W-L-R,ih=H-T-B;
   let peak=0; series.forEach(s=>buckets.forEach(b=>{ if(mat[s][b]>peak) peak=mat[s][b]; }));
   const ymax=niceMax(peak);
@@ -511,7 +509,7 @@ function legend(series,colorOf,mat,buckets){
 
 function rank(rows){
   const el=$('#rank'), by={};
-  rows.forEach(r=>by[r.user]=(by[r.user]||0)+r.cost);
+  rows.filter(r=>!r.missing || r.cost).forEach(r=>by[r.user]=(by[r.user]||0)+r.cost);
   const ks=Object.keys(by).sort((a,b)=>by[b]-by[a]);
   if(!ks.length){ el.innerHTML='<div class="empty">No calls in this range.</div>';
     $('#cap2').textContent=''; return; }
@@ -528,23 +526,28 @@ function rank(rows){
   }).join('')+'</svg>';
 }
 
-function table(rows,key,rest){
+function table(rows,key){
   const by={};
   rows.forEach(r=>{
-    const k=rest.has(r[key])?'Other':r[key];
-    const a=by[k]||(by[k]={calls:0,cost:0,in:0,out:0,cr:0,cw:0});
+    const k=r[key];
+    const a=by[k]||(by[k]={calls:0,cost:0,in:0,out:0,cr:0,cw:0,missing:0,sources:new Set()});
+    a.missing+=r.missing;
+    r.sources.forEach(src=>a.sources.add(src));
     a.calls+=r.calls; a.cost+=r.cost; a.in+=r.in; a.out+=r.out;
     a.cr+=r.cache_read; a.cw+=r.cache_write;
   });
   const ks=Object.keys(by).sort((a,b)=>by[b].cost-by[a].cost);
   if(!ks.length){ $('#table').innerHTML='<div class="empty">No calls in this range.</div>'; return; }
   const sum=f=>ks.reduce((a,n)=>a+by[n][f],0);
-  $('#table').innerHTML='<table><thead><tr><th>'+key+'</th><th>Cost</th><th>Calls</th>'
+  const source=a=>[...a.sources].sort().map(src=>({
+    invoice:'Billed',list:'List estimate',estimate:'Estimate from another date'
+  })[src]).join(' + ')||'—';
+  $('#table').innerHTML='<table><thead><tr><th>'+key+'</th><th>Cost</th><th>Rate source</th><th>Calls</th>'
     +'<th>Input</th><th>Output</th><th>Cache read</th><th>Cache write</th></tr></thead><tbody>'
-    +ks.map(k=>'<tr><td>'+k+(key==='model'?marker(k):'')+'</td><td>'+money(by[k].cost)+'</td><td>'+num(by[k].calls)+'</td><td>'
+    +ks.map(k=>'<tr><td>'+k+'</td><td>'+spend(by[k].cost,by[k].missing)+'</td><td>'+source(by[k])+'</td><td>'+num(by[k].calls)+'</td><td>'
       +num(by[k].in)+'</td><td>'+num(by[k].out)+'</td><td>'+num(by[k].cr)+'</td><td>'
       +num(by[k].cw)+'</td></tr>').join('')
-    +'</tbody><tfoot><tr><td>Total</td><td>'+money(sum('cost'))+'</td><td>'+num(sum('calls'))
+    +'</tbody><tfoot><tr><td>Total</td><td>'+spend(sum('cost'),sum('missing'))+'</td><td></td><td>'+num(sum('calls'))
     +'</td><td>'+num(sum('in'))+'</td><td>'+num(sum('out'))+'</td><td>'+num(sum('cr'))
     +'</td><td>'+num(sum('cw'))+'</td></tr></tfoot></table>';
 }

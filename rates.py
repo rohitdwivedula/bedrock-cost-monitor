@@ -20,96 +20,227 @@ TIER_PATTERNS = [
     (re.compile(r'input[_\-]?tokens?',  re.I), "input"),
 ]
 
-def ce(start, end, svc=None, groupby="Type=DIMENSION,Key=USAGE_TYPE"):
-    ops = [{"Dimensions":{"Key":"RECORD_TYPE","Values":["Usage"]}}]
-    if svc: ops.append({"Dimensions":{"Key":"SERVICE","Values":[svc]}})
-    flt = ops[0] if len(ops)==1 else {"And":ops}
-    cmd=["aws","ce","get-cost-and-usage","--time-period",f"Start={start},End={end}",
-         "--granularity","MONTHLY","--metrics","UnblendedCost","UsageQuantity",
-         "--filter",json.dumps(flt),"--group-by",groupby,
-         "--region",CE_REGION,"--output","json"]
-    r=subprocess.run(cmd,capture_output=True,text=True)
-    if r.returncode: raise SystemExit("CE error: "+r.stderr[:300])
-    return json.loads(r.stdout)
+import fcntl
+import sqlite3
+import time
+from pathlib import Path
+from models import catalogue, resolve
+
+FILE = Path('rates.json')
+TIERS = ('input', 'output', 'cache_read', 'cache_write')
+EDITION = ' (Amazon Bedrock Edition)'
 
 
-# Cost Explorer can only price a model the account has actually been billed for.
-# For anything else, fall back to the public Price List API. These are list
-# prices, not your discounted rate, so they are tagged and CE always wins.
-LIST_TIERS = {
-    "input tokens":       "input",
-    "output tokens":      "output",
-    "cache read tokens":  "cache_read",
-    "cache write tokens": "cache_write",
+def aws(*args):
+    return json.loads(subprocess.check_output(
+        ['aws', *args, '--output', 'json'], timeout=240))
+
+
+def ce(start, end, services=None):
+    filters = [{'Dimensions': {'Key': 'RECORD_TYPE', 'Values': ['Usage']}}]
+    if services:
+        filters.append({'Dimensions': {'Key': 'SERVICE', 'Values': services}})
+    return aws('ce', 'get-cost-and-usage', '--region', CE_REGION,
+               '--time-period', f'Start={start},End={end}',
+               '--granularity', 'DAILY' if services else 'MONTHLY',
+               '--metrics', 'UnblendedCost', 'UsageQuantity',
+               '--filter', json.dumps({'And': filters} if services else filters[0]),
+               '--group-by', 'Type=DIMENSION,Key=SERVICE',
+               *(['Type=DIMENSION,Key=USAGE_TYPE'] if services else []))['ResultsByTime']
+
+
+def multiplier(unit):
+    return {'1ktokens': 1000, '1mtokens': 1, 'tokens': 1000000,
+            'token': 1000000}.get(unit.lower().replace(' ', ''))
+
+
+def norm(s):
+    return re.sub('[^a-z0-9.]', '', s.lower())
+
+
+# Exact Bedrock pricing labels and usage types whose catalogue names differ.
+ALIASES = {
+    'Gemma 3 27B': 'Gemma 3 27B PT',
+    'Qwen3 32B': 'Qwen3 32B (dense)',
+    'Qwen3 Coder 30B A3B': 'Qwen3-Coder-30B-A3B-Instruct',
+    'NVIDIA Nemotron Nano 2': 'NVIDIA Nemotron Nano 9B v2',
+    'NVIDIA Nemotron Nano 2 VL': 'NVIDIA Nemotron Nano 12B v2 VL BF16',
+    'Mistral Large': 'Mistral Large (24.02)',
+}
+USAGE = {
+    'TitanEmbeddingV2-Text': 'Titan Text Embeddings V2',
+    'TitanEmbeddingsG1-Text': 'Titan Embeddings G1 - Text',
+    'Gemma-3-27B-IT': 'Gemma 3 27B PT',
+    'Nemotron-Nano-9B-V2': 'NVIDIA Nemotron Nano 9B v2',
+    'Nemotron-Nano-12B-V2-VL-BF16': 'NVIDIA Nemotron Nano 12B v2 VL BF16',
 }
 
-def list_prices(regions):
-    """{model_name: {tier: $/MTok}} from the public price list."""
-    out = {}
-    for region in regions:
-        p = subprocess.run(["aws","pricing","get-products","--region","us-east-1",
-             "--service-code","AmazonBedrock","--max-items","1000",
-             "--filters",json.dumps([{"Type":"TERM_MATCH","Field":"regionCode","Value":region}]),
-             "--output","json"], capture_output=True, text=True)
-        if p.returncode:
-            print(f"  price list unavailable for {region}: {p.stderr[:90]}", file=sys.stderr)
-            continue
-        for blob in json.loads(p.stdout).get("PriceList", []):
-            d = json.loads(blob)
-            a = d["product"]["attributes"]
-            model = a.get("model")
-            # only the unmodified tiers; "flex"/"priority"/"global" variants are
-            # separately priced and the invocation log cannot tell them apart
-            tier = LIST_TIERS.get((a.get("inferenceType") or "").strip().lower())
-            if not model or not tier:
+
+def invoices(periods, cat):
+    aliases = {norm(k): {v} for k, v in {**ALIASES, **USAGE}.items()}
+    for mid, (_, name) in cat.items():
+        for alias in (mid, name):
+            aliases.setdefault(norm(alias), set()).add(name)
+    totals = collections.defaultdict(lambda: [0., 0.])
+    for period in periods:
+        day = period['TimePeriod']['Start']
+        for group in period['Groups']:
+            service, usage = group['Keys']
+            match = next(((p.search(usage), t) for p, t in TIER_PATTERNS if p.search(usage)), None)
+            if not match:
                 continue
-            dim = list(d["terms"]["OnDemand"].values())[0]["priceDimensions"]
-            pd = list(dim.values())[0]
-            usd = float(pd["pricePerUnit"]["USD"])
-            per_mtok = usd * 1000 if "1K" in pd["unit"] else usd
-            out.setdefault(model, {}).setdefault(tier, round(per_mtok, 6))
-    return out
+            token, tier = match
+            if service.endswith(EDITION):
+                model = service[:-len(EDITION)]
+            else:
+                prefix = usage[:token.start()].partition('-')[2].rstrip('-_')
+                names = aliases.get(norm(re.sub('-mantle$', '', prefix)), set())
+                if len(names) != 1:
+                    continue
+                model = next(iter(names))
+            metrics = group['Metrics']
+            quantity = metrics['UsageQuantity']
+            factor = multiplier(quantity['Unit'])
+            if factor and float(quantity['Amount']) > 0:
+                pair = totals[model, tier, day]
+                pair[0] += float(metrics['UnblendedCost']['Amount'])
+                pair[1] += float(quantity['Amount']) / factor
+    for key, (cost, qty) in totals.items():
+        if cost > 0:
+            yield (*key, cost / qty)
 
-def main():
-    end = (dt.date.today()+dt.timedelta(days=1)).isoformat()
-    start = (dt.date.today().replace(day=1)-dt.timedelta(days=120)).replace(day=1).isoformat()
-    svcs = set()
-    d = ce(start,end,groupby="Type=DIMENSION,Key=SERVICE")
-    for m in d["ResultsByTime"]:
-        for g in m["Groups"]:
-            s=g["Keys"][0]
-            if "(Amazon Bedrock Edition)" in s: svcs.add(s)
-    rates={}
-    for svc in sorted(svcs):
-        d = ce(start,end,svc=svc)
-        agg=collections.defaultdict(lambda:[0.0,0.0])   # tier -> [cost, qty]
-        for m in d["ResultsByTime"]:
-            for g in m["Groups"]:
-                ut=g["Keys"][0]
-                cost=float(g["Metrics"]["UnblendedCost"]["Amount"])
-                qty =float(g["Metrics"]["UsageQuantity"]["Amount"])
-                for pat,tier in TIER_PATTERNS:
-                    if pat.search(ut):
-                        a=agg[tier]; a[0]+=cost; a[1]+=qty
-                        break
-        model = svc.replace(" (Amazon Bedrock Edition)","")
-        r={}
-        for tier,(c,q) in agg.items():
-            if q>0: r[tier]=round(c/q,6)      # qty unit == 1M tokens -> $/MTok
-        if r: rates[model]=r
-    derived = set(rates)
-    # fill gaps with list prices so a model is never silently priced at $0
-    regions = sorted({CE_REGION, "us-east-2", "us-west-1", "us-west-2"})
-    for model, tiers in list_prices(regions).items():
-        if model in rates:
+
+def public(products):
+    for blob in products:
+        d = json.loads(blob)
+        a = d['product']['attributes']
+        label = a.get('inferenceType', '').lower().strip()
+        tier = {'input tokens':'input', 'output tokens':'output',
+                'cache read tokens':'cache_read', 'cache write tokens':'cache_write',
+                'cache write tokens 30m':'cache_write',
+                'prompt cache read input tokens':'cache_read',
+                'prompt cache write input tokens':'cache_write'}.get(label)
+        usage = a.get('usagetype', '').lower()
+        model = a.get('model') or USAGE.get(a.get('usagetype','').partition('-')[2].split('-input-tokens')[0])
+        if not tier or not model or re.search(
+                r'[_-](global|batch|flex|priority|long_ctx|1h|latency|reserved)([_-]|$)', usage):
             continue
-        rates[model] = dict(tiers, _source="list")
-    for m in derived:
-        rates[m]["_source"] = "invoice"
-    json.dump(rates, open("rates.json","w"), indent=2, sort_keys=True)
-    n_list = sum(1 for v in rates.values() if v.get("_source") == "list")
-    print(f"rates for {len(rates)} models -> rates.json "
-          f"({len(derived)} from your invoice, {n_list} from the public price list)")
+        for term in d['terms'].get('OnDemand', {}).values():
+            for dim in term['priceDimensions'].values():
+                factor = multiplier(dim['unit'])
+                if factor and dim.get('beginRange','0') == '0':
+                    price = float(dim['pricePerUnit']['USD']) * factor
+                    if price > 0:
+                        yield ALIASES.get(model, model), tier, price
 
 
-if __name__=="__main__": main()
+def list_prices(regions):
+    prices = {}
+    for region in regions:
+        for service in ('AmazonBedrockFoundationModels', 'AmazonBedrockService', 'AmazonBedrock'):
+            products = aws('pricing', 'get-products', '--region', 'us-east-1',
+                           '--service-code', service, '--filters',
+                           f'Type=TERM_MATCH,Field=regionCode,Value={region}')['PriceList']
+            for model, tier, price in public(products):
+                prices.setdefault((model, tier), price)
+    return prices
+
+
+def update(rt, billed, prices, today):
+    # Store observed prices separately from daily invoice data. A new list
+    # price must not overwrite what was known on a previous day.
+    for model, tier, day, price in billed:
+        r = rt.setdefault(model, {})
+        r.setdefault('_daily', {}).setdefault(tier, {})[day] = price
+    for (model, tier), price in prices.items():
+        r = rt.setdefault(model, {})
+        series = r.setdefault('_public', {}).setdefault(tier, {})
+        if not series or series[max(series)] != price:
+            series[today] = price
+
+
+def price_for(r, tier, day):
+    daily = r.get('_daily', {}).get(tier, {})
+    if day in daily:
+        return daily[day], 'invoice'
+    prior = max((d for d in daily if d < day), default=None)
+    public = r.get('_public', {}).get(tier, {})
+    observed = max((d for d in public if d <= day), default=None)
+    if prior and (not observed or prior >= observed):
+        return daily[prior], 'estimate'
+    if public:
+        return public[observed or min(public)], 'list'
+    if daily:
+        return daily[min(daily)], 'estimate'
+    if tier in r:
+        return r[tier], 'list' if r.get('_source') == 'list' else 'estimate'
+    return None, None
+
+
+def due(rt, now):
+    if not rt.get('_updated'):
+        return True
+    if (now - dt.datetime.fromisoformat(rt['_updated'])).total_seconds() >= 86400:
+        return True
+    # Check only recent activity. Persistent gaps are retried once a day.
+    since = (now - dt.timedelta(days=1)).strftime('%Y-%m-%dT%H:%M:%SZ')
+    with sqlite3.connect('file:spend.db?mode=ro', uri=True) as db:
+        rows = db.execute("""SELECT model_id, max(in_tok), max(out_tok),
+                           max(cache_read), max(cache_write) FROM calls
+                           WHERE ts >= ? GROUP BY model_id""", (since,)).fetchall()
+    cat, keys = catalogue(), set(rt)
+    for mid, *counts in rows:
+        key, _ = resolve(mid, cat, keys)
+        for tier, count in zip(TIERS, counts):
+            if count and price_for(rt.get(key, {}), tier, now.date().isoformat())[0] is None:
+                if [mid, tier] not in rt.get('_checked', []):
+                    return True
+    return False
+
+
+def main(lock):
+    now = dt.datetime.now(dt.timezone.utc)
+    today = now.date()
+    rt = json.loads(FILE.read_text()) if FILE.exists() else {}
+    if '--due' in sys.argv:
+        if time.time() - float(lock.read() or 0) < 3600 or not due(rt, now):
+            return
+    lock.seek(0)
+    lock.truncate()
+    lock.write(str(time.time()))
+    lock.flush()
+    start = (today - dt.timedelta(days=120)).isoformat()
+    end = (today + dt.timedelta(days=1)).isoformat()
+    services = sorted({g['Keys'][0] for p in ce(start, end) for g in p['Groups']
+                       if g['Keys'][0].endswith(EDITION) or
+                       g['Keys'][0] in ('Amazon Bedrock', 'Amazon Bedrock Service')})
+    if not services:
+        raise ValueError('No Bedrock billing data')
+    cat = catalogue(force=True)
+    billed = list(invoices(ce(start, end, services), cat))
+    prices = list_prices(dict.fromkeys([CE_REGION, 'us-east-2', 'us-west-1', 'us-west-2']))
+    if not billed or not prices:
+        raise ValueError('Incomplete AWS pricing response')
+    update(rt, billed, prices, today.isoformat())
+    rt['_updated'] = now.isoformat()
+    rt['_checked'] = []
+    if Path('spend.db').exists():
+        with sqlite3.connect('file:spend.db?mode=ro', uri=True) as db:
+            ids = db.execute('SELECT DISTINCT model_id FROM calls').fetchall()
+        keys = set(rt)
+        for (mid,) in ids:
+            key, _ = resolve(mid, cat, keys)
+            for tier in TIERS:
+                if price_for(rt.get(key, {}), tier, today.isoformat())[0] is None:
+                    rt['_checked'].append([mid, tier])
+    tmp = FILE.with_suffix('.json.tmp')
+    tmp.write_text(json.dumps(rt, sort_keys=True))
+    tmp.replace(FILE)
+    print(f'Updated {len(billed)} daily rates and {len(prices)} public rates')
+
+
+if __name__ == '__main__':
+    with open('.rates.lock', 'a+') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        lock.seek(0)
+        main(lock)
