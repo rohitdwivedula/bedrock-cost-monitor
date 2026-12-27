@@ -110,11 +110,15 @@ def invoices(periods, cat):
             yield (*key, cost / qty)
 
 
-def public(products):
+def public(products, cat):
     for blob in products:
         d = json.loads(blob)
         a = d['product']['attributes']
         label = a.get('inferenceType', '').lower().strip()
+        if not label and a.get('service_tier') == 'standard':
+            label = {'input_tokens_mantle': 'input tokens',
+                     'output_tokens_mantle': 'output tokens',
+                     'Cache Read Input Tokens': 'cache read tokens'}.get(a.get('tokenType'))
         tier = {'input tokens':'input', 'output tokens':'output',
                 'cache read tokens':'cache_read', 'cache write tokens':'cache_write',
                 'cache write tokens 30m':'cache_write',
@@ -125,6 +129,8 @@ def public(products):
         if not tier or not model or re.search(
                 r'[_-](global|batch|flex|priority|long_ctx|1h|latency|reserved)([_-]|$)', usage):
             continue
+        if model in cat:
+            model = cat[model][1]
         for term in d['terms'].get('OnDemand', {}).values():
             for dim in term['priceDimensions'].values():
                 factor = multiplier(dim['unit'])
@@ -134,14 +140,14 @@ def public(products):
                         yield ALIASES.get(model, model), tier, price
 
 
-def list_prices(regions):
+def list_prices(regions, cat):
     prices = {}
     for region in regions:
         for service in ('AmazonBedrockFoundationModels', 'AmazonBedrockService', 'AmazonBedrock'):
             products = aws('pricing', 'get-products', '--region', 'us-east-1',
                            '--service-code', service, '--filters',
                            f'Type=TERM_MATCH,Field=regionCode,Value={region}')['PriceList']
-            for model, tier, price in public(products):
+            for model, tier, price in public(products, cat):
                 prices.setdefault((model, tier), price)
     return prices
 
@@ -203,11 +209,15 @@ def main(lock):
     today = now.date()
     rt = json.loads(FILE.read_text()) if FILE.exists() else {}
     if '--due' in sys.argv:
-        if time.time() - float(lock.read() or 0) < 3600 or not due(rt, now):
+        # Rebuild once after an importer upgrade, even with a recent old snapshot.
+        previous = lock.read().split()
+        if previous and previous[0] == 'v2' and time.time() - float(previous[1]) < 3600:
+            return
+        if rt.get('_format') == 2 and not due(rt, now):
             return
     lock.seek(0)
     lock.truncate()
-    lock.write(str(time.time()))
+    lock.write(f'v2 {time.time()}')
     lock.flush()
     start = (today - dt.timedelta(days=120)).isoformat()
     end = (today + dt.timedelta(days=1)).isoformat()
@@ -218,10 +228,11 @@ def main(lock):
         raise ValueError('No Bedrock billing data')
     cat = catalogue(force=True)
     billed = list(invoices(ce(start, end, services), cat))
-    prices = list_prices(dict.fromkeys([CE_REGION, 'us-east-2', 'us-west-1', 'us-west-2']))
+    prices = list_prices(dict.fromkeys([CE_REGION, 'us-east-2', 'us-west-1', 'us-west-2']), cat)
     if not billed or not prices:
         raise ValueError('Incomplete AWS pricing response')
     update(rt, billed, prices, today.isoformat())
+    rt['_format'] = 2
     rt['_updated'] = now.isoformat()
     rt['_checked'] = []
     if Path('spend.db').exists():

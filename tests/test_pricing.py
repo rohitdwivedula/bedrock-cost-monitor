@@ -14,6 +14,15 @@ class PricingTests(unittest.TestCase):
         from models import resolve
         self.assertEqual(resolve(mid, cat, {'Devstral'}), ('Devstral', 'Devstral 2 123B'))
 
+    def test_standard_cache_product(self):
+        import json
+        product = {'product': {'attributes': {'model': 'v.model', 'service_tier': 'standard',
+                    'tokenType': 'Cache Read Input Tokens'}},
+                   'terms': {'OnDemand': {'term': {'priceDimensions': {
+                    'dim': {'unit': '1K tokens', 'pricePerUnit': {'USD': '0.00055'}}}}}}}
+        self.assertEqual(list(rates.public([json.dumps(product)], {'v.model': ['V', 'M']})),
+                         [('M', 'cache_read', .55)])
+
     def test_price_cut(self):
         rt = {}
         rates.update(rt, [('M', 'input', '2026-01-01', 5)], {('M', 'output'): 10}, '2026-01-01')

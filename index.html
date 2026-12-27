@@ -182,7 +182,7 @@ const TZ=Intl.DateTimeFormat().resolvedOptions().timeZone;
 const TZABBR=new Date().toLocaleTimeString('en-US',{timeZoneName:'short'}).split(' ').pop();
 
 let D=null;                                     // last server response
-const state={rangeH:6, interval:'auto', groupby:'user', users:new Set(), from:'', to:''};
+const state={rangeH:6, interval:'auto', groupby:'user', users:null, from:'', to:''};
 
 /* ---- data: server returns UTC buckets; all calendar work happens here ---- */
 const p2=n=>String(n).padStart(2,'0');
@@ -267,14 +267,8 @@ function reload(){
   if(busy) return;
   busy=true;
   CONTROLS.forEach(c=>{ const e=$(c); if(e) e.disabled=true; });
-  const keep=new Set(state.users);
   $('#chart').style.opacity='.45';
   fetchData().then(()=>{
-    // reconcile against who is in the NEW window; if none of the selected
-    // users appear, select everyone rather than leave a stale invisible
-    // filter that hides every row
-    const present=D.users.filter(u=>keep.has(u));
-    state.users=new Set(present.length?present:D.users);
     buildChips();
     render();
   }).catch(e=>{ $('#rstat').textContent='load failed: '+e.message;
@@ -283,15 +277,23 @@ function reload(){
                    CONTROLS.forEach(c=>{ const e=$(c); if(e) e.disabled=false; }); });
 }
 
+// null means all users, including anyone who appears in a wider range.
+function selected(user){ return state.users===null || state.users.has(user); }
 function buildChips(){
   const c=$('#userchips'); c.innerHTML='';
-  if(!state.users.size) state.users=new Set(D.users);
+  if(D.users.length && !D.users.some(selected)) state.users=null;
   D.users.forEach(u=>{
     const b=document.createElement('button');
     b.className='chip'; b.textContent=u;
-    b.setAttribute('aria-pressed',state.users.has(u));
-    b.onclick=()=>{ state.users.has(u)?state.users.delete(u):state.users.add(u);
-      b.setAttribute('aria-pressed',state.users.has(u)); render(); };
+    b.setAttribute('aria-pressed',selected(u));
+    b.onclick=()=>{
+      if(state.users===null) state.users=new Set(D.users);
+      if(state.users.has(u)) state.users.delete(u);
+      else state.users.add(u);
+      if(D.users.every(selected)) state.users=null;
+      b.setAttribute('aria-pressed',selected(u));
+      render();
+    };
     c.appendChild(b);
   });
 }
@@ -376,7 +378,7 @@ function render(){
     gran=order[i];
     if(new Set(D.rows.map(r=>localKey(r.t,gran))).size<=400) break;
   }
-  const rows=D.rows.filter(r=>state.users.has(r.user));
+  const rows=D.rows.filter(r=>selected(r.user));
   for(const r of rows){
     r.missing ??= r.priced?0:tokens(r);
     r.sources ??= [];
@@ -539,9 +541,16 @@ function table(rows,key){
   const ks=Object.keys(by).sort((a,b)=>by[b].cost-by[a].cost);
   if(!ks.length){ $('#table').innerHTML='<div class="empty">No calls in this range.</div>'; return; }
   const sum=f=>ks.reduce((a,n)=>a+by[n][f],0);
-  const source=a=>[...a.sources].sort().map(src=>({
-    invoice:'Billed',list:'List estimate',estimate:'Estimate from another date'
-  })[src]).join(' + ')||'—';
+  function source(a){
+    const billed=a.sources.has('invoice');
+    const estimates=[];
+    if(a.sources.has('list')) estimates.push('AWS list prices');
+    if(a.sources.has('estimate')) estimates.push('billed rates from other days');
+    if(!estimates.length) return billed?'Billed':'—';
+    const label=billed?'Partly estimated':'Estimated';
+    const detail=(billed?'Includes daily billed rates and ':'Uses ')+estimates.join(' and ')+'.';
+    return '<span title="'+detail+'">'+label+'</span>';
+  }
   $('#table').innerHTML='<table><thead><tr><th>'+key+'</th><th>Cost</th><th>Rate source</th><th>Calls</th>'
     +'<th>Input</th><th>Output</th><th>Cache read</th><th>Cache write</th></tr></thead><tbody>'
     +ks.map(k=>'<tr><td>'+k+'</td><td>'+spend(by[k].cost,by[k].missing)+'</td><td>'+source(by[k])+'</td><td>'+num(by[k].calls)+'</td><td>'
